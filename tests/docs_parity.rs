@@ -108,6 +108,8 @@ fn selected_model(dispatched: bool) -> BoardModel {
                     session: "w1".into(),
                     at: SystemTime::now(),
                     cleaned: false,
+                    desk: false,
+                    pane_id: None,
                 },
             )
             .expect("dispatch");

@@ -784,6 +784,37 @@ pub trait DispatchHost {
     {
         run_cleanup_job(&job, &plan, host_kind, self);
     }
+    /// Dispatch settings from `[dispatch]` in `config.toml`.
+    fn dispatch_settings(&self) -> crate::agents::DispatchSettings {
+        crate::agents::DispatchSettings::default()
+    }
+    /// Whether desk dispatch is enabled via `[dispatch] desk_workspace`.
+    fn desk_dispatch_enabled(&self) -> bool {
+        self.dispatch_settings().desk_workspace.is_some()
+    }
+    /// Default agent profile for unassigned tasks (`[dispatch] default_agent`).
+    fn default_agent_profile(&self) -> Option<String> {
+        self.dispatch_settings().default_agent
+    }
+    /// Open or reuse a pane in the dedicated Herdr desk workspace, returning `(workspace_id, pane_id)`.
+    fn create_desk_pane(
+        &mut self,
+        _workspace_label: &str,
+        _solo_tab_label: &str,
+        _solo_max_panes: usize,
+        _pane_label: &str,
+        _cwd: &Path,
+    ) -> Result<(String, String), String> {
+        Err("desk dispatch is not supported on this host".into())
+    }
+    /// Whether a previously created Herdr desk pane still exists.
+    fn desk_pane_exists(&mut self, _pane_id: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// Close a Herdr desk pane (ignoring already-closed panes).
+    fn close_desk_pane(&mut self, _pane_id: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// The workspace's root pane. Only Herdr's own `workspace_not_found` is
     /// [`RootPaneError::WorkspaceGone`].
     fn root_pane(&mut self, workspace_id: &str) -> Result<String, RootPaneError>;
@@ -1654,6 +1685,63 @@ impl DispatchHost for SystemDispatchHost {
     fn begin_cleanup(&mut self, job: CleanupJob, plan: Vec<CleanupPlanRow>, host_kind: HostKind) {
         let mut host = self.clone();
         std::thread::spawn(move || run_cleanup_job(&job, &plan, host_kind, &mut host));
+    }
+
+    fn dispatch_settings(&self) -> crate::agents::DispatchSettings {
+        crate::agents::DispatchSettings::load(&self.state_dir).unwrap_or_default()
+    }
+
+    fn create_desk_pane(
+        &mut self,
+        workspace_label: &str,
+        solo_tab_label: &str,
+        solo_max_panes: usize,
+        pane_label: &str,
+        cwd: &Path,
+    ) -> Result<(String, String), String> {
+        if self.rex() {
+            return Err("desk dispatch is only supported inside Herdr".into());
+        }
+        herdr_create_desk_pane(workspace_label, solo_tab_label, solo_max_panes, pane_label, cwd)
+    }
+
+    fn desk_pane_exists(&mut self, pane_id: &str) -> Result<bool, String> {
+        if self.rex() {
+            return Ok(false);
+        }
+        let output = Command::new("herdr")
+            .args(["pane", "get", pane_id])
+            .output()
+            .map_err(|error| format!("could not run herdr: {error}"))?;
+        if !output.status.success() {
+            if matches!(
+                herdr_error_code(&output.stderr).as_deref(),
+                Some("pane_not_found") | Some("workspace_not_found")
+            ) {
+                return Ok(false);
+            }
+            return Err(herdr_failure(&output.stderr));
+        }
+        Ok(true)
+    }
+
+    fn close_desk_pane(&mut self, pane_id: &str) -> Result<(), String> {
+        if self.rex() {
+            return Ok(());
+        }
+        let output = Command::new("herdr")
+            .args(["pane", "close", pane_id])
+            .output()
+            .map_err(|error| format!("could not run herdr: {error}"))?;
+        if !output.status.success()
+            && matches!(
+                herdr_error_code(&output.stderr).as_deref(),
+                Some("pane_not_found") | Some("workspace_not_found")
+            )
+        {
+            return Ok(());
+        }
+        herdr_json(output).map(|_| ())
     }
 
     fn root_pane(&mut self, workspace_id: &str) -> Result<String, RootPaneError> {
@@ -2532,6 +2620,207 @@ fn herdr_error_detail(stderr: &[u8]) -> Option<String> {
         .map(|code| format!("herdr: {code}"))
 }
 
+fn herdr_run_json(args: &[&str]) -> Result<Value, String> {
+    let output = Command::new("herdr")
+        .args(args)
+        .output()
+        .map_err(|error| format!("could not run herdr: {error}"))?;
+    herdr_json(output)
+}
+
+fn extract_herdr_pane_id(value: &Value) -> Option<String> {
+    for ptr in ["/result/pane/pane_id", "/result/root_pane/pane_id", "/result/pane_id"] {
+        if let Some(id) = value.pointer(ptr).and_then(Value::as_str) {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+fn extract_herdr_tab_id(value: &Value) -> Option<String> {
+    for ptr in [
+        "/result/tab/tab_id",
+        "/result/pane/tab_id",
+        "/result/root_pane/tab_id",
+        "/result/tab_id",
+    ] {
+        if let Some(id) = value.pointer(ptr).and_then(Value::as_str) {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+fn herdr_create_desk_pane(
+    workspace_label: &str,
+    solo_tab_label: &str,
+    solo_max_panes: usize,
+    pane_label: &str,
+    cwd: &Path,
+) -> Result<(String, String), String> {
+    let cwd_str = cwd.to_string_lossy();
+    let ws_list = herdr_run_json(&["workspace", "list"])?;
+    let existing_ws = ws_list
+        .pointer("/result/workspaces")
+        .and_then(Value::as_array)
+        .and_then(|list| {
+            list.iter().find(|ws| {
+                ws.get("label").and_then(Value::as_str) == Some(workspace_label)
+            })
+        })
+        .and_then(|ws| ws.get("workspace_id").and_then(Value::as_str))
+        .map(str::to_string);
+
+    let (workspace_id, pane_id) = if let Some(ws_id) = existing_ws {
+        let tabs_val = herdr_run_json(&["tab", "list", "--workspace", &ws_id])?;
+        let solo_tab_id = tabs_val
+            .pointer("/result/tabs")
+            .and_then(Value::as_array)
+            .and_then(|tabs| {
+                tabs.iter().find(|tab| {
+                    tab.get("label").and_then(Value::as_str) == Some(solo_tab_label)
+                })
+            })
+            .and_then(|tab| tab.get("tab_id").and_then(Value::as_str))
+            .map(str::to_string);
+
+        let pane_id = if let Some(tab_id) = solo_tab_id {
+            let panes_val = herdr_run_json(&["pane", "list", "--workspace", &ws_id])?;
+            let solo_panes: Vec<String> = panes_val
+                .pointer("/result/panes")
+                .and_then(Value::as_array)
+                .map(|panes| {
+                    panes
+                        .iter()
+                        .filter(|p| p.get("tab_id").and_then(Value::as_str) == Some(tab_id.as_str()))
+                        .filter_map(|p| p.get("pane_id").and_then(Value::as_str).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !solo_panes.is_empty() && solo_panes.len() < solo_max_panes {
+                let anchor = solo_panes.last().expect("non-empty solo panes");
+                let split_val = herdr_run_json(&[
+                    "pane",
+                    "split",
+                    anchor,
+                    "--direction",
+                    "right",
+                    "--cwd",
+                    &cwd_str,
+                    "--no-focus",
+                ])?;
+                extract_herdr_pane_id(&split_val)
+                    .ok_or_else(|| "herdr pane split returned no pane_id".to_string())?
+            } else {
+                let tab_val = herdr_run_json(&[
+                    "tab",
+                    "create",
+                    "--workspace",
+                    &ws_id,
+                    "--cwd",
+                    &cwd_str,
+                    "--label",
+                    pane_label,
+                    "--no-focus",
+                ])?;
+                if let Some(pid) = extract_herdr_pane_id(&tab_val) {
+                    pid
+                } else if let Some(new_tab_id) = extract_herdr_tab_id(&tab_val) {
+                    let after = herdr_run_json(&["pane", "list", "--workspace", &ws_id])?;
+                    after
+                        .pointer("/result/panes")
+                        .and_then(Value::as_array)
+                        .and_then(|panes| {
+                            panes.iter().find(|p| {
+                                p.get("tab_id").and_then(Value::as_str) == Some(new_tab_id.as_str())
+                            })
+                        })
+                        .and_then(|p| p.get("pane_id").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .ok_or_else(|| "herdr tab create returned no pane_id".to_string())?
+                } else {
+                    return Err("herdr tab create returned neither pane_id nor tab_id".into());
+                }
+            }
+        } else {
+            let tab_val = herdr_run_json(&[
+                "tab",
+                "create",
+                "--workspace",
+                &ws_id,
+                "--cwd",
+                &cwd_str,
+                "--label",
+                solo_tab_label,
+                "--no-focus",
+            ])?;
+            if let Some(pid) = extract_herdr_pane_id(&tab_val) {
+                pid
+            } else if let Some(new_tab_id) = extract_herdr_tab_id(&tab_val) {
+                let after = herdr_run_json(&["pane", "list", "--workspace", &ws_id])?;
+                after
+                    .pointer("/result/panes")
+                    .and_then(Value::as_array)
+                    .and_then(|panes| {
+                        panes.iter().find(|p| {
+                            p.get("tab_id").and_then(Value::as_str) == Some(new_tab_id.as_str())
+                        })
+                    })
+                    .and_then(|p| p.get("pane_id").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .ok_or_else(|| "herdr tab create returned no pane_id".to_string())?
+            } else {
+                return Err("herdr tab create returned neither pane_id nor tab_id".into());
+            }
+        };
+        (ws_id, pane_id)
+    } else {
+        let created = herdr_run_json(&[
+            "workspace",
+            "create",
+            "--cwd",
+            &cwd_str,
+            "--label",
+            workspace_label,
+            "--no-focus",
+        ])?;
+        let ws_id = created
+            .pointer("/result/workspace/workspace_id")
+            .or_else(|| created.pointer("/result/workspace_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "herdr workspace create returned no workspace_id".to_string())?;
+        let pane_id = if let Some(pid) = extract_herdr_pane_id(&created) {
+            pid
+        } else {
+            let panes = herdr_run_json(&["pane", "list", "--workspace", &ws_id])?;
+            panes
+                .pointer("/result/panes/0/pane_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| "new herdr workspace has no root pane".to_string())?
+        };
+        let tab_id = if let Some(tid) = extract_herdr_tab_id(&created) {
+            Some(tid)
+        } else {
+            herdr_run_json(&["tab", "list", "--workspace", &ws_id])
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/result/tabs/0/tab_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+        };
+        if let Some(tid) = tab_id {
+            let _ = herdr_run_json(&["tab", "rename", &tid, solo_tab_label]);
+        }
+        (ws_id, pane_id)
+    };
+
+    let _ = herdr_run_json(&["pane", "rename", &pane_id, pane_label]);
+    Ok((workspace_id, pane_id))
+}
+
 /// The board card's preview: cached refs only, so it opens without a network round trip.
 pub fn inspect_cleanup_cached_with_host(
     state: &DomainState,
@@ -2569,6 +2858,7 @@ pub fn cleanup_plan(
     }
     let project = match &task.scope {
         TaskScope::Project { path } => PathBuf::from(path),
+        TaskScope::Global if record.desk => PathBuf::from(&record.worktree),
         TaskScope::Global => return Err(CleanupError::NotDispatched),
     };
     Ok(CleanupPlanRow {
@@ -2647,6 +2937,36 @@ pub fn clean_planned_with_host(
     host_kind: HostKind,
     host: &mut impl DispatchHost,
 ) -> Result<CleanupResult, CleanupError> {
+    if plan.record.desk {
+        if owned_elsewhere(&plan.record, host_kind) {
+            return Err(CleanupError::OtherHost(plan.record.host));
+        }
+        let workspace = if host_kind.is_hosted() {
+            if let Some(pane_id) = plan.record.pane_id.as_deref() {
+                host.close_desk_pane(pane_id).map_err(CleanupError::Host)?;
+                WorkspaceCleanup::Removed
+            } else {
+                WorkspaceCleanup::Missing
+            }
+        } else {
+            WorkspaceCleanup::Kept
+        };
+        return Ok(CleanupResult {
+            remote: None,
+            warning: None,
+            workspace_warning: None,
+            branch_reason: None,
+            number: plan.number,
+            title: plan.title.clone(),
+            worktree_path: plan.record.worktree.clone(),
+            branch_name: String::new(),
+            base: None,
+            workspace_id: plan.record.session.clone(),
+            worktree: WorktreeCleanup::Missing,
+            branch: BranchCleanup::Kept,
+            workspace,
+        });
+    }
     let refs = plan.refs;
     let preview = inspect_planned(plan, host_kind, host)?;
     if preview.inspection.dirty {
@@ -3209,6 +3529,37 @@ pub fn launch_unavailable(task: &Task, host_kind: HostKind) -> Option<&'static s
     }
 }
 
+/// Host-aware [`launch_unavailable`]: allows desk tasks inside Herdr when `[dispatch] desk_workspace` is configured.
+pub fn launch_unavailable_with_host(
+    task: &Task,
+    host_kind: HostKind,
+    host: &impl DispatchHost,
+) -> Option<&'static str> {
+    if !host_kind.is_hosted() {
+        Some(NO_LAUNCH_NO_HOST)
+    } else if task.scope == TaskScope::Global {
+        if host_kind == HostKind::Herdr && host.desk_dispatch_enabled() {
+            None
+        } else {
+            Some(NO_LAUNCH_DESK)
+        }
+    } else {
+        None
+    }
+}
+
+/// Resolve the agent profile for `task`: explicit agent assignee, or `default_agent` when unassigned.
+/// Tasks explicitly assigned to `you` or a named person always return `None`.
+pub fn effective_agent_assignee<'a>(task: &'a Task, default_agent: Option<&'a str>) -> Option<&'a str> {
+    if let Some(agent) = task.agent_assignee() {
+        Some(agent)
+    } else if task.assignee.is_none() {
+        default_agent
+    } else {
+        None
+    }
+}
+
 /// The status row (and CLI line) for a start that could not launch.
 pub fn no_launch_message(reason: &str) -> String {
     format!("started · no launch: {reason}")
@@ -3257,8 +3608,9 @@ pub fn start_route_checked(
     host: &mut impl DispatchHost,
 ) -> (StartRoute, AgentCheck) {
     let plain = (StartRoute::Plain, AgentCheck::NotChecked);
-    // Unassigned, or assigned to a person (you, or a named one): nothing to launch or ask.
-    let Some(assignee) = task.agent_assignee() else {
+    let default_agent = host.default_agent_profile();
+    // Unassigned (without default_agent), or assigned to a person (you, or a named one): nothing to launch or ask.
+    let Some(assignee) = effective_agent_assignee(task, default_agent.as_deref()) else {
         return plain;
     };
     // An agent starting its own task never launches another copy of itself.
@@ -3266,7 +3618,7 @@ pub fn start_route_checked(
         return plain;
     }
     let Some(record) = task.dispatch.as_ref() else {
-        let route = match launch_unavailable(task, host_kind) {
+        let route = match launch_unavailable_with_host(task, host_kind, host) {
             Some(reason) => StartRoute::NoLaunch { reason },
             None => StartRoute::Dispatch,
         };
@@ -3286,6 +3638,27 @@ pub fn start_route_checked(
     }
     if owned_elsewhere(record, host_kind) {
         return (StartRoute::Plain, AgentCheck::OtherHost(record.host));
+    }
+    if record.desk {
+        let Some(pane) = record.pane_id.as_deref() else {
+            return gone;
+        };
+        match host.desk_pane_exists(pane) {
+            Ok(false) => return gone,
+            Err(reason) => return (StartRoute::Plain, AgentCheck::Unreachable { reason }),
+            Ok(true) => {}
+        }
+        return match host.pane_agent(pane) {
+            Ok(PaneAgent::Absent) => gone,
+            Ok(PaneAgent::Present { name }) => (
+                StartRoute::Plain,
+                AgentCheck::Running {
+                    pane: pane.to_string(),
+                    name,
+                },
+            ),
+            Err(reason) => (StartRoute::Plain, AgentCheck::Unreachable { reason }),
+        };
     }
     let pane = match task.number {
         Some(number) => host.agent_pane(&record.session, &agent_name(number, assignee)),
@@ -3834,6 +4207,9 @@ pub struct EligibleDispatch {
     pub id: Uuid,
     pub number: u64,
     pub assignee: String,
+    pub desk: bool,
+    pub auto_assigned: bool,
+    desk_settings: crate::agents::DispatchSettings,
     task: Task,
     profile: crate::agents::AgentProfile,
     project: PathBuf,
@@ -3904,6 +4280,8 @@ pub struct LaunchUndo {
 enum Created {
     /// A relaunch typed into the recorded workspace's pane.
     Nothing,
+    /// A desk dispatch opened a pane in the shared desk workspace.
+    DeskPane { pane_id: String },
     /// A relaunch opened a workspace on the recorded worktree.
     Workspace,
     /// A worktree and its workspace. `branch_from` is the commit a branch made for this
@@ -3935,6 +4313,12 @@ pub fn undo_launch(
     let worktree = Path::new(&record.worktree);
     let branch_from = match &undo.created {
         Created::Nothing => return None,
+        Created::DeskPane { pane_id } => {
+            return host.close_desk_pane(pane_id).err().map(|error| Leftover {
+                what: format!("pane {pane_id} ({error})"),
+                workspace_open: true,
+            });
+        }
         Created::Workspace => {
             return host.close_workspace(workspace).err().map(|error| Leftover {
                 what: format!("{noun} {workspace} ({error})"),
@@ -4011,7 +4395,8 @@ pub fn check_with_host(
     host_kind: HostKind,
     host: &mut impl DispatchHost,
 ) -> Result<EligibleDispatch, DispatchError> {
-    check_inner(state, id, profiles, again, host_kind, &mut |project| {
+    let settings = host.dispatch_settings();
+    check_inner(state, id, profiles, again, host_kind, &settings, &mut |project| {
         host.is_git_repo(project) == Ok(true)
     })
 }
@@ -4025,7 +4410,18 @@ pub fn check_task(
     profiles: &AgentProfiles,
     host_kind: HostKind,
 ) -> Result<EligibleDispatch, DispatchError> {
-    check_inner(state, id, profiles, false, host_kind, &mut |_| true)
+    let settings = crate::agents::DispatchSettings::default();
+    check_inner(state, id, profiles, false, host_kind, &settings, &mut |_| true)
+}
+
+pub fn check_task_with_settings(
+    state: &DomainState,
+    id: Uuid,
+    profiles: &AgentProfiles,
+    host_kind: HostKind,
+    settings: &crate::agents::DispatchSettings,
+) -> Result<EligibleDispatch, DispatchError> {
+    check_inner(state, id, profiles, false, host_kind, settings, &mut |_| true)
 }
 
 fn check_inner(
@@ -4034,16 +4430,24 @@ fn check_inner(
     profiles: &AgentProfiles,
     again: bool,
     host_kind: HostKind,
+    desk_settings: &crate::agents::DispatchSettings,
     is_git_repo: &mut dyn FnMut(&Path) -> bool,
 ) -> Result<EligibleDispatch, DispatchError> {
     let task = state.get(id).cloned().ok_or(DispatchError::UnknownTask)?;
     let number = task.number.ok_or(DispatchError::UnknownTask)?;
     // A person (you, or a named one) is never dispatched, even when a profile later takes
-    // their name.
-    let assignee = task
-        .agent_assignee()
-        .map(str::to_string)
-        .ok_or(DispatchError::NoAssignee)?;
+    // their name. An unassigned task falls back to `[dispatch] default_agent` when configured.
+    let (assignee, auto_assigned) = if let Some(agent) = task.agent_assignee() {
+        (agent.to_string(), false)
+    } else if task.assignee.is_none() {
+        let default = desk_settings
+            .default_agent
+            .clone()
+            .ok_or(DispatchError::NoAssignee)?;
+        (default, true)
+    } else {
+        return Err(DispatchError::NoAssignee);
+    };
     if !host_kind.is_hosted() {
         return Err(DispatchError::NoHost);
     }
@@ -4061,13 +4465,22 @@ fn check_inner(
     if task.status == HumanStatus::Done {
         return Err(DispatchError::DoneTask);
     }
-    let project = match &task.scope {
-        TaskScope::Project { path } => PathBuf::from(path),
-        TaskScope::Global => return Err(DispatchError::NeedsGitProject),
+    let (project, desk) = match &task.scope {
+        TaskScope::Project { path } => {
+            let p = PathBuf::from(path);
+            if !is_git_repo(&p) {
+                return Err(DispatchError::NeedsGitProject);
+            }
+            (p, false)
+        }
+        TaskScope::Global => {
+            if host_kind == HostKind::Herdr && desk_settings.desk_workspace.is_some() {
+                (PathBuf::from(crate::scope::expand_home("~")), true)
+            } else {
+                return Err(DispatchError::NeedsGitProject);
+            }
+        }
     };
-    if !is_git_repo(&project) {
-        return Err(DispatchError::NeedsGitProject);
-    }
     let mut profile = profiles
         .get(&assignee)
         .ok_or_else(|| DispatchError::UnknownAgent(assignee.clone()))?
@@ -4076,6 +4489,22 @@ fn check_inner(
     profile
         .env
         .insert(crate::domain::AGENT_ENV.to_string(), assignee.clone());
+    if desk {
+        let label = DispatchNames::new(number, &task.title).label;
+        profile
+            .env
+            .insert("TSK_TASK_ID".to_string(), format!("T{number}"));
+        profile.env.insert("TSK_TASK_LABEL".to_string(), label);
+        if let Some(ws) = &desk_settings.desk_workspace {
+            profile
+                .env
+                .insert("TSK_DESK_WORKSPACE".to_string(), ws.clone());
+        }
+        profile.env.insert(
+            "TSK_SOLO_TAB".to_string(),
+            desk_settings.solo_tab().to_string(),
+        );
+    }
     if let Some(existing) = &task.dispatch {
         if !again {
             return Err(DispatchError::AlreadyDispatched(existing.worktree.clone()));
@@ -4086,11 +4515,14 @@ fn check_inner(
         }
     }
     let host = host_kind.agent_host().ok_or(DispatchError::NoHost)?;
-    let settings = profiles.project(&project).cloned();
+    let settings = (!desk).then(|| profiles.project(&project).cloned()).flatten();
     Ok(EligibleDispatch {
         id,
         number,
         assignee,
+        desk,
+        auto_assigned,
+        desk_settings: desk_settings.clone(),
         task,
         profile,
         project,
@@ -4268,6 +4700,106 @@ pub fn launch_with_host(
     };
     let mut warning = None;
     let mut pane_use = PaneUse::Type;
+    if eligible.desk {
+        let ws_label = eligible
+            .desk_settings
+            .desk_workspace
+            .as_deref()
+            .unwrap_or("tsk");
+        let solo_tab = eligible.desk_settings.solo_tab();
+        let solo_max = eligible.desk_settings.solo_max_panes();
+        let label = DispatchNames::new(number, &task.title).label;
+
+        let (workspace_id, pane_id, made) = if let Some(existing) =
+            task.dispatch.as_ref().filter(|_| eligible.again)
+        {
+            if let Some(pid) = existing
+                .pane_id
+                .as_deref()
+                .filter(|_| !existing.cleaned)
+                .filter(|pid| host.desk_pane_exists(pid) == Ok(true))
+                .filter(|pid| host.pane_has_agent(pid) == Ok(false))
+            {
+                (existing.session.clone(), pid.to_string(), Created::Nothing)
+            } else {
+                let (ws_id, pid) = host
+                    .create_desk_pane(ws_label, solo_tab, solo_max, &label, project)
+                    .map_err(DispatchError::Host)?;
+                (ws_id, pid.clone(), Created::DeskPane { pane_id: pid })
+            }
+        } else {
+            let (ws_id, pid) = host
+                .create_desk_pane(ws_label, solo_tab, solo_max, &label, project)
+                .map_err(DispatchError::Host)?;
+            (ws_id, pid.clone(), Created::DeskPane { pane_id: pid })
+        };
+
+        let name_launch = !host.launches_as_command()
+            && (task.dispatch.is_none() || host.pane_has_agent(&pane_id) == Ok(false));
+        let steps = rendered_steps(task);
+        let cwd_str = project.to_string_lossy().into_owned();
+        let rendered = profile.render_desk(&RenderContext {
+            number,
+            title: &task.title,
+            notes: task.notes.as_deref().unwrap_or_default(),
+            steps: &steps,
+            worktree: &cwd_str,
+            branch: "",
+            base: "",
+        });
+        let launcher_key = format!("desk-{}", pane_id.replace(':', "-"));
+        let launch = run_launch(
+            host,
+            platform,
+            powershell.as_deref(),
+            (
+                &launcher_key,
+                &pane_id,
+                if made == Created::Nothing {
+                    PaneUse::Type
+                } else {
+                    PaneUse::New
+                },
+            ),
+            &rendered,
+            (&agent_name(number, assignee), project),
+            None,
+        );
+        let record = Dispatch {
+            argv: rendered.argv,
+            worktree: cwd_str,
+            branch: String::new(),
+            base: None,
+            base_ref: None,
+            base_commit: None,
+            base_remote: None,
+            host: eligible.host,
+            session: workspace_id,
+            at: SystemTime::now(),
+            cleaned: false,
+            desk: true,
+            pane_id: Some(pane_id.clone()),
+        };
+        let undo = LaunchUndo {
+            project: project.to_path_buf(),
+            created: made,
+        };
+        if let Err(LaunchFailure { error, .. }) = launch {
+            return Err(match undo_launch(host, &record, &undo) {
+                None => error,
+                Some(left) => error.noting(&format!("left behind: {}", left.what)),
+            });
+        }
+        return Ok(Launched {
+            record,
+            naming: name_launch.then(|| AgentNaming {
+                pane_id,
+                name: agent_name(number, assignee),
+            }),
+            warning,
+            undo,
+        });
+    }
     let (
         worktree,
         branch,
@@ -4468,6 +5000,8 @@ pub fn launch_with_host(
         session: workspace_id,
         at: SystemTime::now(),
         cleaned: false,
+        desk: false,
+        pane_id: None,
     };
     let undo = LaunchUndo {
         project: project.to_path_buf(),
@@ -4645,7 +5179,7 @@ pub fn launch_bulk_job(
 ) -> Result<Launched, DispatchError> {
     #[cfg(test)]
     thread_probe::record(&job.project);
-    if host.is_git_repo(&job.project) != Ok(true) {
+    if !job.desk && host.is_git_repo(&job.project) != Ok(true) {
         return Err(DispatchError::NeedsGitProject);
     }
     launch_with_host(job, None, host)
@@ -4762,8 +5296,16 @@ pub fn commit_launch_with_status(
     launched: Launched,
     start: bool,
 ) -> Result<DispatchResult, DispatchError> {
+    let auto_assignee = eligible
+        .auto_assigned
+        .then(|| crate::domain::Assignee::agent(&eligible.assignee));
     state
-        .record_dispatch_with_status(eligible.id, launched.record.clone(), start)
+        .record_dispatch_with_status_and_assignee(
+            eligible.id,
+            launched.record.clone(),
+            start,
+            auto_assignee,
+        )
         .map_err(|error| DispatchError::Store(error.to_string()))?;
     Ok(DispatchResult {
         warning: launched.warning,
@@ -10657,6 +11199,8 @@ mod tests {
                         session: "w9".into(),
                         at: SystemTime::now(),
                         cleaned: false,
+                        desk: false,
+                        pane_id: None,
                     },
                 )
                 .expect("legacy dispatch");
@@ -10799,6 +11343,8 @@ mod tests {
             session: "w1".into(),
             at: SystemTime::now(),
             cleaned: false,
+            desk: false,
+            pane_id: None,
         };
         let value = serde_json::to_value(&record).unwrap();
         assert!(value.get("base").is_none());
@@ -11291,6 +11837,8 @@ mod tests {
             session: "w9".into(),
             at: SystemTime::now(),
             cleaned: false,
+            desk: false,
+            pane_id: None,
         };
         let inspect = || {
             SystemDispatchHost::in_state_dir(root.join("state"))
@@ -11384,6 +11932,8 @@ mod tests {
             session: "w9".into(),
             at: SystemTime::now(),
             cleaned: false,
+            desk: false,
+            pane_id: None,
         };
         let inspection = SystemDispatchHost::in_state_dir(root.join("state"))
             .inspect_cleanup(&project, &record, HostKind::Standalone)
@@ -11482,5 +12032,192 @@ mod herdr_outcome_tests {
         );
         assert!(pane_agent_outcome(false, b"", &error("server_down")).is_err());
         assert!(pane_agent_outcome(true, b"not json", b"").is_err());
+    }
+
+    #[test]
+    fn desk_dispatch_auto_assigns_delivers_replies_and_cleans_pane_without_git() {
+        use crate::agents::AgentProfiles;
+        use crate::dispatch::*;
+        use crate::domain::{DomainState, TaskScope};
+        use std::path::{Path, PathBuf};
+
+        struct DeskTestHost {
+            settings: crate::agents::DispatchSettings,
+            created_panes: Vec<(String, String, usize, String)>,
+            closed_panes: Vec<String>,
+            launched_scripts: Vec<(String, String)>,
+            prompted: Vec<(String, String)>,
+            pane_alive: bool,
+            agent_running: bool,
+        }
+
+        impl DispatchHost for DeskTestHost {
+            fn is_git_repo(&mut self, _project: &Path) -> Result<bool, String> {
+                panic!("desk dispatch must never check git");
+            }
+            fn create_worktree(
+                &mut self,
+                _project: &Path,
+                _branch: &str,
+                _base: Option<&str>,
+                _label: &str,
+            ) -> Result<CreatedWorktree, String> {
+                panic!("desk dispatch must never create a worktree");
+            }
+            fn root_pane(&mut self, _workspace_id: &str) -> Result<String, RootPaneError> {
+                panic!("desk dispatch must use recorded pane_id");
+            }
+            fn run_in_pane(&mut self, _pane_id: &str, _command: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn pane_agent(&mut self, _pane_id: &str) -> Result<PaneAgent, String> {
+                if self.agent_running {
+                    Ok(PaneAgent::Present {
+                        name: Some("t1-pi".into()),
+                    })
+                } else {
+                    Ok(PaneAgent::Absent)
+                }
+            }
+            fn prompt_agent(&mut self, pane_id: &str, text: &str) -> Result<(), PromptError> {
+                self.prompted.push((pane_id.to_string(), text.to_string()));
+                Ok(())
+            }
+            fn write_launcher(&mut self, key: &str, script: &str) -> Result<PathBuf, String> {
+                self.launched_scripts.push((key.to_string(), script.to_string()));
+                Ok(PathBuf::from(format!("/tmp/tsk-test-{key}.sh")))
+            }
+            fn launcher_path(&self, key: &str) -> Result<PathBuf, String> {
+                Ok(PathBuf::from(format!("/tmp/tsk-test-{key}.sh")))
+            }
+            fn remove_launcher(&mut self, _key: &str) {}
+            fn dispatch_settings(&self) -> crate::agents::DispatchSettings {
+                self.settings.clone()
+            }
+            fn create_desk_pane(
+                &mut self,
+                workspace_label: &str,
+                solo_tab_label: &str,
+                solo_max_panes: usize,
+                pane_label: &str,
+                _cwd: &Path,
+            ) -> Result<(String, String), String> {
+                self.created_panes.push((
+                    workspace_label.to_string(),
+                    solo_tab_label.to_string(),
+                    solo_max_panes,
+                    pane_label.to_string(),
+                ));
+                Ok(("w99".into(), "w99:p7".into()))
+            }
+            fn desk_pane_exists(&mut self, _pane_id: &str) -> Result<bool, String> {
+                Ok(self.pane_alive)
+            }
+            fn close_desk_pane(&mut self, pane_id: &str) -> Result<(), String> {
+                self.closed_panes.push(pane_id.to_string());
+                self.pane_alive = false;
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("tsk-desk-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            r#"
+[dispatch]
+default_agent = "pi"
+desk_workspace = "tsk"
+desk_solo_tab = "solo"
+desk_solo_max_panes = 4
+
+[agent.pi]
+command = ["/usr/local/bin/tsk-agent-launch"]
+"#,
+        )
+        .unwrap();
+        let profiles = AgentProfiles::load(&dir).unwrap();
+        let settings = crate::agents::DispatchSettings::load(&dir).unwrap();
+        assert_eq!(settings.default_agent.as_deref(), Some("pi"));
+        assert_eq!(settings.desk_workspace.as_deref(), Some("tsk"));
+        assert_eq!(settings.solo_tab(), "solo");
+        assert_eq!(settings.solo_max_panes(), 4);
+
+        let mut state = DomainState::default();
+        let id = state
+            .create(
+                "Investigate overnight stall",
+                None,
+                TaskScope::Global,
+                crate::domain::ProvenanceOrigin::Manual,
+                None,
+            )
+            .unwrap();
+        state.assign_numbers_for_persistence();
+
+        // Owner-assigned task must never be overridden by default_agent.
+        let owner_id = state
+            .create(
+                "Human only",
+                None,
+                TaskScope::Global,
+                crate::domain::ProvenanceOrigin::Manual,
+                None,
+            )
+            .unwrap();
+        state.assign_numbers_for_persistence();
+        state
+            .assign(owner_id, Some(crate::domain::Assignee::you()))
+            .unwrap();
+
+        let mut host = DeskTestHost {
+            settings,
+            created_panes: Vec::new(),
+            closed_panes: Vec::new(),
+            launched_scripts: Vec::new(),
+            prompted: Vec::new(),
+            pane_alive: true,
+            agent_running: true,
+        };
+        assert_eq!(
+            check_with_host(&state, owner_id, &profiles, false, HostKind::Herdr, &mut host),
+            Err(DispatchError::NoAssignee)
+        );
+
+        // Unassigned desk task auto-assigns to @pi and opens pane in `tsk` workspace.
+        let result = run_with_host(&mut state, id, &profiles, false, HostKind::Herdr, &mut host)
+            .expect("desk dispatch succeeds");
+        assert_eq!(result.assignee, "pi");
+        assert!(result.record.desk);
+        assert_eq!(result.record.session, "w99");
+        assert_eq!(result.record.pane_id.as_deref(), Some("w99:p7"));
+        assert_eq!(host.created_panes.len(), 1);
+        assert_eq!(host.created_panes[0].0, "tsk");
+        assert_eq!(host.created_panes[0].1, "solo");
+        assert_eq!(host.created_panes[0].2, 4);
+        assert!(host.launched_scripts[0].1.contains("TSK_TASK_ID"));
+        assert!(host.launched_scripts[0].1.contains("desk task T1"));
+
+        let task = state.get(id).unwrap();
+        assert_eq!(task.agent_assignee(), Some("pi"));
+
+        // Reply delivery routes directly to pane_id even if the pane moved to a new tab.
+        let (route, check) = start_route_checked(task, "you", HostKind::Herdr, &mut host);
+        assert_eq!(route, StartRoute::Plain);
+        let delivery = deliver_reply(task, &check, "unblocked", Some("go ahead"), &mut host);
+        assert_eq!(delivery, Some(Delivery::Sent));
+        assert_eq!(host.prompted.len(), 1);
+        assert_eq!(host.prompted[0].0, "w99:p7");
+        assert!(host.prompted[0].1.contains("go ahead"));
+
+        // Cleanup closes only the desk pane without touching git.
+        let cleaned = clean_with_host(&mut state, id, HostKind::Herdr, &mut host)
+            .expect("desk cleanup succeeds");
+        assert_eq!(cleaned.workspace, WorkspaceCleanup::Removed);
+        assert_eq!(host.closed_panes, vec!["w99:p7"]);
+        assert!(state.get(id).unwrap().dispatch.as_ref().unwrap().cleaned);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -344,6 +344,16 @@ pub const DEFAULT_PROMPT: &str = "You were dispatched to T{number} ({title}) in 
 7. A message `[tsk T{number} sent back] …` is review feedback, with any failed checks: address it, then set review again.
 8. Never set the task to done; the person who reviews it does.";
 
+/// Default prompt for desk tasks (no git worktree, branch, or PR).
+pub const DEFAULT_DESK_PROMPT: &str = "You were dispatched to desk task T{number} ({title}).
+
+1. Run `tsk list T{number} --json` first. Read `notes`, `steps`, and any closed `past_blocks` (`replies`) or `past_reviews` (`feedback` and failed `checks`) — the user's latest reply or feedback is your direction.
+2. Follow all paths referenced in `notes` and complete the task. If you spawn multiple worker panes manually via `herdr pane split`, run `tsk-promote` first so this task moves to its own labeled tab.
+3. Record key output paths or summary with `tsk edit T{number} --append-notes \"…\"` (never overwrite existing notes with `--notes`).
+4. When your work is ready for the user: `tsk status T{number} review --on {on} --done \"…\" --check \"…\"`. When blocked on a user decision: `tsk status T{number} blocked --on {on} --why \"…\" --needs \"…\" --option \"…\"`, then stop and wait.
+5. A message `[tsk T{number} unblocked] …`, `[tsk T{number} reply] …`, or `[tsk T{number} sent back] …` is the user's answer: act on it, then set review or blocked again.
+6. Never set the task to `done`; the user does.";
+
 /// All agent profiles loaded from one state directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentProfiles {
@@ -546,6 +556,32 @@ impl AgentProfile {
         let template = [
             Some(self.prompt.as_deref().unwrap_or(DEFAULT_PROMPT)),
             project.and_then(|project| project.prompt_append.as_deref()),
+            self.prompt_append.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim_end)
+        .filter(|layer| !layer.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+        let prompt = render_template(&template, context, on);
+        let mut argv = self
+            .command
+            .iter()
+            .map(|argument| render_template(argument, context, on))
+            .collect::<Vec<_>>();
+        argv.push(prompt);
+        RenderedLaunch {
+            argv,
+            env: self.env.clone(),
+        }
+    }
+
+    /// Substitute this profile for a desk task (no git worktree/branch/PR).
+    pub fn render_desk(&self, context: &RenderContext<'_>) -> RenderedLaunch {
+        let on = crate::domain::OWNER;
+        let template = [
+            Some(self.prompt.as_deref().unwrap_or(DEFAULT_DESK_PROMPT)),
             self.prompt_append.as_deref(),
         ]
         .into_iter()
@@ -965,14 +1001,30 @@ impl BoardDefaults {
     }
 }
 
-/// Where dispatch checks out new worktrees: `[dispatch] worktrees` in `config.toml`.
+/// Dispatch settings from `[dispatch]` in `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DispatchSettings {
     /// The worktree root, `~` expanded and absolute. `None`: `<state dir>/worktrees`.
     pub worktrees: Option<PathBuf>,
+    /// Agent profile used when dispatching an unassigned task.
+    pub default_agent: Option<String>,
+    /// Herdr workspace label for desk dispatches. Setting this enables desk dispatch in Herdr.
+    pub desk_workspace: Option<String>,
+    /// Shared tab label inside `desk_workspace` for single-agent desk tasks (default: `solo`).
+    pub desk_solo_tab: Option<String>,
+    /// Max panes in `desk_solo_tab` before opening a dedicated labeled tab (default: 4).
+    pub desk_solo_max_panes: Option<usize>,
 }
 
 impl DispatchSettings {
+    pub fn solo_tab(&self) -> &str {
+        self.desk_solo_tab.as_deref().unwrap_or("solo")
+    }
+
+    pub fn solo_max_panes(&self) -> usize {
+        self.desk_solo_max_panes.unwrap_or(4)
+    }
+
     /// Read `[dispatch]` from `<state_dir>/config.toml`. A missing file, table, or key is the
     /// default; only the `[dispatch]` table is validated, so a broken profile never blocks it.
     pub fn load(state_dir: impl AsRef<Path>) -> Result<Self, AgentLoadError> {
@@ -1001,10 +1053,17 @@ impl DispatchSettings {
         let table = dispatch
             .as_table_like()
             .ok_or_else(|| invalid("must be a table".into()))?;
+        const ALLOWED: &[&str] = &[
+            "worktrees",
+            "default_agent",
+            "desk_workspace",
+            "desk_solo_tab",
+            "desk_solo_max_panes",
+        ];
         if let Some(key) = table
             .iter()
             .map(|(key, _)| key)
-            .find(|key| *key != "worktrees")
+            .find(|key| !ALLOWED.contains(key))
         {
             return Err(invalid(format!("unknown key {key:?}")));
         }
@@ -1021,7 +1080,64 @@ impl DispatchSettings {
                 Some(expanded)
             }
         };
-        Ok(Self { worktrees })
+        let default_agent = match table.get("default_agent").map(|item| item.as_str()) {
+            None => None,
+            Some(None) => return Err(invalid("default_agent must be a string".into())),
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(invalid("default_agent must not be empty".into()));
+                }
+                let normalized = normalize_thread(trimmed).map_err(|error| {
+                    invalid(format!(
+                        "default_agent {raw:?}: {}",
+                        thread_refusal_message(error).replacen("thread", "name", 1)
+                    ))
+                })?;
+                Some(normalized)
+            }
+        };
+        let desk_workspace = match table.get("desk_workspace").map(|item| item.as_str()) {
+            None => None,
+            Some(None) => return Err(invalid("desk_workspace must be a string".into())),
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(invalid("desk_workspace must not be empty".into()));
+                }
+                Some(trimmed.to_string())
+            }
+        };
+        let desk_solo_tab = match table.get("desk_solo_tab").map(|item| item.as_str()) {
+            None => None,
+            Some(None) => return Err(invalid("desk_solo_tab must be a string".into())),
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(invalid("desk_solo_tab must not be empty".into()));
+                }
+                Some(trimmed.to_string())
+            }
+        };
+        let desk_solo_max_panes = match table.get("desk_solo_max_panes") {
+            None => None,
+            Some(item) => {
+                let value = item
+                    .as_integer()
+                    .ok_or_else(|| invalid("desk_solo_max_panes must be a positive integer".into()))?;
+                if value < 1 {
+                    return Err(invalid("desk_solo_max_panes must be at least 1".into()));
+                }
+                Some(value as usize)
+            }
+        };
+        Ok(Self {
+            worktrees,
+            default_agent,
+            desk_workspace,
+            desk_solo_tab,
+            desk_solo_max_panes,
+        })
     }
 }
 

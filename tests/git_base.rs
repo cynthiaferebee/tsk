@@ -246,6 +246,8 @@ fn cleanup_fetches_recorded_upstream_without_a_local_pull_and_keeps_squash_branc
         session: "not-used".into(),
         at: std::time::SystemTime::now(),
         cleaned: false,
+        desk: false,
+        pane_id: None,
     };
     let mut host = SystemDispatchHost::in_state_dir(r.root.join("state"));
     let inspection = host
@@ -425,6 +427,8 @@ fn footer_default_cache_refreshes_after_dispatch_updates_origin_head() {
                 session: "not-opened".into(),
                 at: std::time::SystemTime::now(),
                 cleaned: false,
+                desk: false,
+                pane_id: None,
             },
         )
         .unwrap();
@@ -699,6 +703,8 @@ fn cleanup_confirmed_during_a_background_check_waits_for_that_one_fetch() {
         session: "not-used".into(),
         at: std::time::SystemTime::now(),
         cleaned: false,
+        desk: false,
+        pane_id: None,
     };
     let mut host = SystemDispatchHost::in_state_dir(r.root.join("state"));
     let cached = host
@@ -800,6 +806,8 @@ fn a_background_merge_check_sees_a_remote_merge_the_cached_refs_miss() {
         session: "not-used".into(),
         at: std::time::SystemTime::now(),
         cleaned: false,
+        desk: false,
+        pane_id: None,
     };
     let mut host = SystemDispatchHost::in_state_dir(r.root.join("state"));
     assert!(

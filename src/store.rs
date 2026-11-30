@@ -4089,6 +4089,8 @@ mod tests {
                     session: session.into(),
                     at: UNIX_EPOCH + Duration::from_secs(1_793_817_827),
                     cleaned: false,
+                    desk: false,
+                    pane_id: None,
                 },
             )
             .expect("record");

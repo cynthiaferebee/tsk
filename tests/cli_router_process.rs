@@ -606,6 +606,8 @@ fn blocked_dispatched_task(dir: &std::path::Path) {
                 session: "w0".into(),
                 at: SystemTime::now(),
                 cleaned: false,
+                desk: false,
+                pane_id: None,
             },
         )
         .expect("record");

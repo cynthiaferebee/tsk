@@ -39,6 +39,8 @@ fn record(number: u64) -> Dispatch {
         session: "w1".into(),
         at: std::time::SystemTime::UNIX_EPOCH,
         cleaned: false,
+        desk: false,
+        pane_id: None,
     }
 }
 

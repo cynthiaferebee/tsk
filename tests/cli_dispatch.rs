@@ -1381,6 +1381,8 @@ impl CleanupRepo {
                     session: "w1".into(),
                     at: std::time::SystemTime::now(),
                     cleaned: false,
+                    desk: false,
+                    pane_id: None,
                 },
             )
             .unwrap();

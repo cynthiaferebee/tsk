@@ -303,6 +303,8 @@ mod tests {
                             session: "w0".into(),
                             at: std::time::SystemTime::now(),
                             cleaned: false,
+                            desk: false,
+                            pane_id: None,
                         },
                     )
                     .expect("record");

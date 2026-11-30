@@ -769,6 +769,8 @@ mod tests {
             session: "w1".into(),
             at: std::time::SystemTime::UNIX_EPOCH,
             cleaned: false,
+            desk: false,
+            pane_id: None,
         }
     }
 

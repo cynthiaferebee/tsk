@@ -137,6 +137,12 @@ pub struct Dispatch {
     /// available for inspection and a deliberate relaunch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cleaned: bool,
+    /// True when dispatched as a desk task (no git worktree/branch/PR).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desk: bool,
+    /// Exact Herdr pane id for a desk dispatch (survives tab promotion via `herdr pane move`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
 }
 
 /// What a [`Dispatch`] reads from. A record from before the host field (store v6, and the
@@ -166,6 +172,10 @@ struct DispatchWire {
     at: SystemTime,
     #[serde(default)]
     cleaned: bool,
+    #[serde(default)]
+    desk: bool,
+    #[serde(default)]
+    pane_id: Option<String>,
 }
 
 impl From<DispatchWire> for Dispatch {
@@ -184,6 +194,8 @@ impl From<DispatchWire> for Dispatch {
             session: wire.session,
             at: wire.at,
             cleaned: wire.cleaned,
+            desk: wire.desk,
+            pane_id: wire.pane_id,
         }
     }
 }
@@ -2085,11 +2097,26 @@ impl DomainState {
     pub fn record_dispatch_with_status(
         &mut self,
         id: Uuid,
+        dispatch: Dispatch,
+        start: bool,
+    ) -> Result<(), DomainError> {
+        self.record_dispatch_with_status_and_assignee(id, dispatch, start, None)
+    }
+
+    pub fn record_dispatch_with_status_and_assignee(
+        &mut self,
+        id: Uuid,
         mut dispatch: Dispatch,
         start: bool,
+        auto_assignee: Option<Assignee>,
     ) -> Result<(), DomainError> {
         let by = current_actor();
         let task = self.task_mut(id)?;
+        if let Some(assignee) = auto_assignee {
+            if task.assignee.is_none() {
+                task.set_assigned(Some(assignee));
+            }
+        }
         dispatch.cleaned = false;
         let at = dispatch.at;
         let from = task.status;

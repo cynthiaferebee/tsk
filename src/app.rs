@@ -2293,6 +2293,11 @@ pub enum CleanupOffer {
         result: CleanupResult,
         close_workspace: bool,
     },
+    /// A desk dispatch completed without git worktree/PR checks; close its pane once saved.
+    DeskConverged {
+        number: u64,
+        pane_id: Option<String>,
+    },
 }
 
 /// Offer cleanup only when one cursor task would newly become done. A missing recorded
@@ -2318,6 +2323,15 @@ pub fn offer_cleanup_prompt_with_host(
     };
     if record.cleaned {
         return Ok(CleanupOffer::None);
+    }
+    if record.desk {
+        let number = task.number.unwrap_or(0);
+        let pane_id = record.pane_id.clone();
+        domain
+            .record_dispatch_cleaned(id, crate::domain::CleanupOutcome::Removed)
+            .and_then(|()| domain.complete_after_cleanup(id))
+            .map_err(|error| CleanupError::Store(error.to_string()))?;
+        return Ok(CleanupOffer::DeskConverged { number, pane_id });
     }
     if model.cleanup_running() {
         return Ok(CleanupOffer::Busy);
@@ -3430,26 +3444,35 @@ fn start_moves(task: &crate::domain::Task, any_status: bool) -> bool {
     }
 }
 
-/// Whether a start of `task` would launch its agent: assigned, never dispatched, not done, not
-/// archived, and dispatch can work here. A done task set back to started is a status
-/// correction and never launches.
-fn start_launches(task: &crate::domain::Task, host_kind: HostKind) -> bool {
-    start_assigns_a_launch(task) && dispatch::launch_unavailable(task, host_kind).is_none()
+/// Whether a start of `task` would launch its agent: assigned (or using `default_agent`),
+/// never dispatched, not done, not archived, and dispatch can work here.
+fn start_launches(
+    task: &crate::domain::Task,
+    host_kind: HostKind,
+    host: &impl DispatchHost,
+) -> bool {
+    start_assigns_a_launch(task, host)
+        && dispatch::launch_unavailable_with_host(task, host_kind, host).is_none()
 }
 
-/// Assigned, never dispatched, not done, not archived: a start that would launch if it could.
-fn start_assigns_a_launch(task: &crate::domain::Task) -> bool {
-    task.agent_assignee().is_some()
+/// Assigned (or unassigned with `default_agent`), never dispatched, not done, not archived.
+fn start_assigns_a_launch(task: &crate::domain::Task, host: &impl DispatchHost) -> bool {
+    let default_agent = host.default_agent_profile();
+    dispatch::effective_agent_assignee(task, default_agent.as_deref()).is_some()
         && task.dispatch.is_none()
         && task.status != HumanStatus::Done
         && !task.archived
 }
 
 /// Why a start of `task` launches nothing although it is assigned and never dispatched:
-/// outside Herdr, or a desk task. Such a start is plain and says why.
-fn start_no_launch(task: &crate::domain::Task, host_kind: HostKind) -> Option<&'static str> {
-    start_assigns_a_launch(task)
-        .then(|| dispatch::launch_unavailable(task, host_kind))
+/// outside Herdr, or a desk task when desk dispatch is off.
+fn start_no_launch(
+    task: &crate::domain::Task,
+    host_kind: HostKind,
+    host: &impl DispatchHost,
+) -> Option<&'static str> {
+    start_assigns_a_launch(task, host)
+        .then(|| dispatch::launch_unavailable_with_host(task, host_kind, host))
         .flatten()
 }
 
@@ -3511,7 +3534,7 @@ fn route_board_start(
         return true;
     }
     let launches = |task: &crate::domain::Task| {
-        start_moves(task, any_status) && start_launches(task, host_kind)
+        start_moves(task, any_status) && start_launches(task, host_kind, host)
     };
     if model.bulk_verb_active() {
         // A set where nothing would launch is the plain batch, with no card and no
@@ -3526,7 +3549,7 @@ fn route_board_start(
                 .filter_map(|id| domain.get(*id))
                 .filter(|task| start_moves(task, any_status))
                 .filter_map(|task| {
-                    start_no_launch(task, host_kind).map(|reason| {
+                    start_no_launch(task, host_kind, host).map(|reason| {
                         (
                             task.board_identifier()
                                 .unwrap_or_else(|| "task".to_string()),
@@ -3571,7 +3594,8 @@ fn route_board_start(
     let Some(task) = targets.first().and_then(|id| domain.get(*id)) else {
         return false;
     };
-    if task.agent_assignee().is_none()
+    let default_agent = host.default_agent_profile();
+    if dispatch::effective_agent_assignee(task, default_agent.as_deref()).is_none()
         || !start_moves(task, any_status)
         || task.status == HumanStatus::Done
         || task.archived
@@ -3749,6 +3773,35 @@ fn approve_review(
             };
             model.sync_from_domain(domain);
             let message = close_converged_workspace(&result, close_workspace, host);
+            model.set_message(with_released(
+                message,
+                report_released(&released, name_agent),
+            ));
+            record_notice_dismissals_without_blocking_persist(store, domain);
+            return Ok(());
+        }
+        Ok(CleanupOffer::DeskConverged { number, pane_id }) => {
+            let Some(baseline) = load_baseline(store, model)? else {
+                return Ok(());
+            };
+            let dispatch_running = model.bulk_dispatch_running();
+            let released = match save_releasing(store, domain, dispatch_running, host_kind, host) {
+                Ok(released) => released,
+                Err(error) => {
+                    fail_board_save(domain, model, save_recovery, baseline, error.to_string());
+                    return Ok(());
+                }
+            };
+            model.sync_from_domain(domain);
+            let mut message = format!("done T{number}");
+            if host_kind.is_hosted() {
+                if let Some(pid) = pane_id.as_deref() {
+                    match host.close_desk_pane(pid) {
+                        Ok(()) => message.push_str(" · pane closed"),
+                        Err(err) => message.push_str(&format!(" · pane kept: {err}")),
+                    }
+                }
+            }
             model.set_message(with_released(
                 message,
                 report_released(&released, name_agent),
@@ -4012,7 +4065,7 @@ fn start_plain_and_save(
         {
             continue;
         }
-        if start_launches(task, host_kind) {
+        if start_launches(task, host_kind, host) {
             refused.push(
                 task.board_identifier()
                     .unwrap_or_else(|| "task".to_string()),
@@ -4101,13 +4154,14 @@ fn check_marked_dispatches(
     ids: impl IntoIterator<Item = uuid::Uuid>,
     profiles: &AgentProfiles,
     host_kind: HostKind,
+    settings: &crate::agents::DispatchSettings,
 ) -> (Vec<dispatch::EligibleDispatch>, Vec<(String, String)>) {
     let mut ids = ids.into_iter().collect::<Vec<_>>();
     ids.sort_by_key(|id| domain.get(*id).and_then(|task| task.number));
     let mut launch = Vec::new();
     let mut skipped = Vec::new();
     for id in ids {
-        match dispatch::check_task(domain, id, profiles, host_kind) {
+        match dispatch::check_task_with_settings(domain, id, profiles, host_kind, settings) {
             Ok(eligible) => launch.push(eligible),
             Err(error) => {
                 let identifier = domain
@@ -4162,10 +4216,10 @@ fn open_bulk_start_card(
         .collect::<Vec<_>>();
     let (launching, start_only): (Vec<_>, Vec<_>) = starting
         .into_iter()
-        .partition(|task| start_launches(task, host_kind));
+        .partition(|task| start_launches(task, host_kind, host));
     let no_launch = start_only
         .iter()
-        .filter_map(|task| start_no_launch(task, host_kind).map(|reason| (task.id, reason)))
+        .filter_map(|task| start_no_launch(task, host_kind, host).map(|reason| (task.id, reason)))
         .collect::<Vec<_>>();
     let start_only = start_only
         .into_iter()
@@ -4218,13 +4272,16 @@ pub fn open_bulk_dispatch_card(
     host_kind: HostKind,
     host: &mut impl DispatchHost,
 ) {
-    let (launch, skipped) = check_marked_dispatches(domain, launching, profiles, host_kind);
+    let settings = host.dispatch_settings();
+    let (launch, skipped) =
+        check_marked_dispatches(domain, launching, profiles, host_kind, &settings);
     if launch.is_empty() && start_only.is_empty() {
         model.set_message(crate::ui::board::nothing_to_dispatch(&skipped));
         return;
     }
     let mut projects = launch
         .iter()
+        .filter(|eligible| !eligible.desk)
         .map(|eligible| eligible.project().to_path_buf())
         .collect::<Vec<_>>();
     projects.sort();
@@ -4338,11 +4395,13 @@ fn start_bulk_dispatch(
         }
     };
     let total = prompt.launch.len();
+    let settings = host.dispatch_settings();
     let (jobs, failed) = check_marked_dispatches(
         domain,
         prompt.launch.iter().map(|eligible| eligible.id),
         &profiles,
         host_kind,
+        &settings,
     );
     model.clear_marks();
     if jobs.is_empty() {
@@ -4819,6 +4878,39 @@ fn handle_board_intent_with_host(
                         };
                     model.sync_from_domain(domain);
                     let message = close_converged_workspace(&result, close_workspace, host);
+                    model.set_message(with_released(
+                        message,
+                        report_released(&released, name_agent),
+                    ));
+                    record_notice_dismissals_without_blocking_persist(store, domain);
+                    return Ok(false);
+                }
+                Ok(CleanupOffer::DeskConverged { number, pane_id }) => {
+                    let dispatch_running = model.bulk_dispatch_running();
+                    let released =
+                        match save_releasing(store, domain, dispatch_running, host_kind, host) {
+                            Ok(released) => released,
+                            Err(error) => {
+                                fail_board_save(
+                                    domain,
+                                    model,
+                                    save_recovery,
+                                    baseline,
+                                    error.to_string(),
+                                );
+                                return Ok(false);
+                            }
+                        };
+                    model.sync_from_domain(domain);
+                    let mut message = format!("done T{number}");
+                    if host_kind.is_hosted() {
+                        if let Some(pid) = pane_id.as_deref() {
+                            match host.close_desk_pane(pid) {
+                                Ok(()) => message.push_str(" · pane closed"),
+                                Err(err) => message.push_str(&format!(" · pane kept: {err}")),
+                            }
+                        }
+                    }
                     model.set_message(with_released(
                         message,
                         report_released(&released, name_agent),
@@ -13021,6 +13113,8 @@ mod quick_assign_tests {
                     session: workspace.into(),
                     at: std::time::SystemTime::now(),
                     cleaned: false,
+                    desk: false,
+                    pane_id: None,
                 },
             )
             .expect("record earlier launch");
@@ -15841,6 +15935,8 @@ mod quick_assign_tests {
                     session: "w0".into(),
                     at: std::time::SystemTime::now(),
                     cleaned: false,
+                    desk: false,
+                    pane_id: None,
                 },
             )
             .expect("record the launch");
@@ -18648,6 +18744,8 @@ mod quick_assign_tests {
                 session: "w0".into(),
                 at: std::time::SystemTime::now(),
                 cleaned: false,
+                desk: false,
+                pane_id: None,
             }
         }
 
@@ -18817,6 +18915,7 @@ mod quick_assign_tests {
                 [desk],
                 &temp.profiles(),
                 HostKind::Herdr,
+                &crate::agents::DispatchSettings::default(),
             );
             assert!(launch.is_empty());
             assert_eq!(
@@ -22296,6 +22395,8 @@ mod queued_cleanup_tests {
                     session: "w1".into(),
                     at: SystemTime::now(),
                     cleaned: false,
+                    desk: false,
+                    pane_id: None,
                 },
             )
             .expect("dispatch");
@@ -23473,6 +23574,8 @@ mod bulk_cleanup_tests {
             session: format!("w-{label}"),
             at: SystemTime::now(),
             cleaned: false,
+            desk: false,
+            pane_id: None,
         }
     }
 
@@ -24860,6 +24963,8 @@ mod merge_cleanup_tests {
                             session: format!("w-{title}"),
                             at: SystemTime::now(),
                             cleaned: false,
+                            desk: false,
+                            pane_id: None,
                         },
                     )
                     .expect("dispatch");
