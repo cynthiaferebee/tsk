@@ -1702,7 +1702,13 @@ impl DispatchHost for SystemDispatchHost {
         if self.rex() {
             return Err("desk dispatch is only supported inside Herdr".into());
         }
-        herdr_create_desk_pane(workspace_label, solo_tab_label, solo_max_panes, pane_label, cwd)
+        herdr_create_desk_pane(
+            workspace_label,
+            solo_tab_label,
+            solo_max_panes,
+            pane_label,
+            cwd,
+        )
     }
 
     fn desk_pane_exists(&mut self, pane_id: &str) -> Result<bool, String> {
@@ -2629,7 +2635,11 @@ fn herdr_run_json(args: &[&str]) -> Result<Value, String> {
 }
 
 fn extract_herdr_pane_id(value: &Value) -> Option<String> {
-    for ptr in ["/result/pane/pane_id", "/result/root_pane/pane_id", "/result/pane_id"] {
+    for ptr in [
+        "/result/pane/pane_id",
+        "/result/root_pane/pane_id",
+        "/result/pane_id",
+    ] {
         if let Some(id) = value.pointer(ptr).and_then(Value::as_str) {
             return Some(id.to_string());
         }
@@ -2664,9 +2674,8 @@ fn herdr_create_desk_pane(
         .pointer("/result/workspaces")
         .and_then(Value::as_array)
         .and_then(|list| {
-            list.iter().find(|ws| {
-                ws.get("label").and_then(Value::as_str) == Some(workspace_label)
-            })
+            list.iter()
+                .find(|ws| ws.get("label").and_then(Value::as_str) == Some(workspace_label))
         })
         .and_then(|ws| ws.get("workspace_id").and_then(Value::as_str))
         .map(str::to_string);
@@ -2677,9 +2686,8 @@ fn herdr_create_desk_pane(
             .pointer("/result/tabs")
             .and_then(Value::as_array)
             .and_then(|tabs| {
-                tabs.iter().find(|tab| {
-                    tab.get("label").and_then(Value::as_str) == Some(solo_tab_label)
-                })
+                tabs.iter()
+                    .find(|tab| tab.get("label").and_then(Value::as_str) == Some(solo_tab_label))
             })
             .and_then(|tab| tab.get("tab_id").and_then(Value::as_str))
             .map(str::to_string);
@@ -2692,8 +2700,12 @@ fn herdr_create_desk_pane(
                 .map(|panes| {
                     panes
                         .iter()
-                        .filter(|p| p.get("tab_id").and_then(Value::as_str) == Some(tab_id.as_str()))
-                        .filter_map(|p| p.get("pane_id").and_then(Value::as_str).map(str::to_string))
+                        .filter(|p| {
+                            p.get("tab_id").and_then(Value::as_str) == Some(tab_id.as_str())
+                        })
+                        .filter_map(|p| {
+                            p.get("pane_id").and_then(Value::as_str).map(str::to_string)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -3550,7 +3562,10 @@ pub fn launch_unavailable_with_host(
 
 /// Resolve the agent profile for `task`: explicit agent assignee, or `default_agent` when unassigned.
 /// Tasks explicitly assigned to `you` or a named person always return `None`.
-pub fn effective_agent_assignee<'a>(task: &'a Task, default_agent: Option<&'a str>) -> Option<&'a str> {
+pub fn effective_agent_assignee<'a>(
+    task: &'a Task,
+    default_agent: Option<&'a str>,
+) -> Option<&'a str> {
     if let Some(agent) = task.agent_assignee() {
         Some(agent)
     } else if task.assignee.is_none() {
@@ -4396,9 +4411,15 @@ pub fn check_with_host(
     host: &mut impl DispatchHost,
 ) -> Result<EligibleDispatch, DispatchError> {
     let settings = host.dispatch_settings();
-    check_inner(state, id, profiles, again, host_kind, &settings, &mut |project| {
-        host.is_git_repo(project) == Ok(true)
-    })
+    check_inner(
+        state,
+        id,
+        profiles,
+        again,
+        host_kind,
+        &settings,
+        &mut |project| host.is_git_repo(project) == Ok(true),
+    )
 }
 
 /// The same checks from task state alone, leaving out the git-repository check: the bulk card
@@ -4411,7 +4432,15 @@ pub fn check_task(
     host_kind: HostKind,
 ) -> Result<EligibleDispatch, DispatchError> {
     let settings = crate::agents::DispatchSettings::default();
-    check_inner(state, id, profiles, false, host_kind, &settings, &mut |_| true)
+    check_inner(
+        state,
+        id,
+        profiles,
+        false,
+        host_kind,
+        &settings,
+        &mut |_| true,
+    )
 }
 
 pub fn check_task_with_settings(
@@ -4421,7 +4450,9 @@ pub fn check_task_with_settings(
     host_kind: HostKind,
     settings: &crate::agents::DispatchSettings,
 ) -> Result<EligibleDispatch, DispatchError> {
-    check_inner(state, id, profiles, false, host_kind, settings, &mut |_| true)
+    check_inner(state, id, profiles, false, host_kind, settings, &mut |_| {
+        true
+    })
 }
 
 fn check_inner(
@@ -4515,7 +4546,9 @@ fn check_inner(
         }
     }
     let host = host_kind.agent_host().ok_or(DispatchError::NoHost)?;
-    let settings = (!desk).then(|| profiles.project(&project).cloned()).flatten();
+    let settings = (!desk)
+        .then(|| profiles.project(&project).cloned())
+        .flatten();
     Ok(EligibleDispatch {
         id,
         number,
@@ -4560,8 +4593,8 @@ pub fn preview_prompt(
 ) -> Result<PromptPreview, DispatchError> {
     let task = state.get(id).ok_or(DispatchError::UnknownTask)?;
     let number = task.number.ok_or(DispatchError::UnknownTask)?;
-    let assignee = task
-        .agent_assignee()
+    let default_agent = host.default_agent_profile();
+    let assignee = effective_agent_assignee(task, default_agent.as_deref())
         .map(str::to_string)
         .ok_or(DispatchError::NoAssignee)?;
     let profile = profiles
@@ -4571,6 +4604,7 @@ pub fn preview_prompt(
         TaskScope::Project { path } => Some(PathBuf::from(path)),
         TaskScope::Global => None,
     };
+    let desk_dispatch = project.is_none() && host.desk_dispatch_enabled();
     let settings = project
         .as_deref()
         .and_then(|project| profiles.project(project));
@@ -4614,22 +4648,25 @@ pub fn preview_prompt(
                     .unwrap_or_else(|| "{worktree}".into());
                 (worktree, branch, base)
             }
+            None if desk_dispatch => (crate::scope::expand_home("~"), String::new(), String::new()),
             None => ("{worktree}".into(), "{branch}".into(), "{base}".into()),
         },
     };
     let steps = rendered_steps(task);
-    let rendered = profile.render(
-        &RenderContext {
-            number,
-            title: &task.title,
-            notes: task.notes.as_deref().unwrap_or_default(),
-            steps: &steps,
-            worktree: &worktree,
-            branch: &branch,
-            base: &base,
-        },
-        settings,
-    );
+    let render_context = RenderContext {
+        number,
+        title: &task.title,
+        notes: task.notes.as_deref().unwrap_or_default(),
+        steps: &steps,
+        worktree: &worktree,
+        branch: &branch,
+        base: &base,
+    };
+    let rendered = if desk_dispatch {
+        profile.render_desk(&render_context)
+    } else {
+        profile.render(&render_context, settings)
+    };
     let mut env_names = rendered.env.keys().cloned().collect::<Vec<_>>();
     env_names.push(crate::domain::AGENT_ENV.to_string());
     env_names.sort();
@@ -4639,7 +4676,7 @@ pub fn preview_prompt(
         argv: rendered.argv,
         env_names,
         predicted: task.dispatch.is_none() && project.is_some(),
-        desk: project.is_none(),
+        desk: project.is_none() && !desk_dispatch,
     })
 }
 
@@ -4710,29 +4747,28 @@ pub fn launch_with_host(
         let solo_max = eligible.desk_settings.solo_max_panes();
         let label = DispatchNames::new(number, &task.title).label;
 
-        let (workspace_id, pane_id, made) = if let Some(existing) =
-            task.dispatch.as_ref().filter(|_| eligible.again)
-        {
-            if let Some(pid) = existing
-                .pane_id
-                .as_deref()
-                .filter(|_| !existing.cleaned)
-                .filter(|pid| host.desk_pane_exists(pid) == Ok(true))
-                .filter(|pid| host.pane_has_agent(pid) == Ok(false))
-            {
-                (existing.session.clone(), pid.to_string(), Created::Nothing)
+        let (workspace_id, pane_id, made) =
+            if let Some(existing) = task.dispatch.as_ref().filter(|_| eligible.again) {
+                if let Some(pid) = existing
+                    .pane_id
+                    .as_deref()
+                    .filter(|_| !existing.cleaned)
+                    .filter(|pid| host.desk_pane_exists(pid) == Ok(true))
+                    .filter(|pid| host.pane_has_agent(pid) == Ok(false))
+                {
+                    (existing.session.clone(), pid.to_string(), Created::Nothing)
+                } else {
+                    let (ws_id, pid) = host
+                        .create_desk_pane(ws_label, solo_tab, solo_max, &label, project)
+                        .map_err(DispatchError::Host)?;
+                    (ws_id, pid.clone(), Created::DeskPane { pane_id: pid })
+                }
             } else {
                 let (ws_id, pid) = host
                     .create_desk_pane(ws_label, solo_tab, solo_max, &label, project)
                     .map_err(DispatchError::Host)?;
                 (ws_id, pid.clone(), Created::DeskPane { pane_id: pid })
-            }
-        } else {
-            let (ws_id, pid) = host
-                .create_desk_pane(ws_label, solo_tab, solo_max, &label, project)
-                .map_err(DispatchError::Host)?;
-            (ws_id, pid.clone(), Created::DeskPane { pane_id: pid })
-        };
+            };
 
         let name_launch = !host.launches_as_command()
             && (task.dispatch.is_none() || host.pane_has_agent(&pane_id) == Ok(false));
@@ -12084,7 +12120,8 @@ mod herdr_outcome_tests {
                 Ok(())
             }
             fn write_launcher(&mut self, key: &str, script: &str) -> Result<PathBuf, String> {
-                self.launched_scripts.push((key.to_string(), script.to_string()));
+                self.launched_scripts
+                    .push((key.to_string(), script.to_string()));
                 Ok(PathBuf::from(format!("/tmp/tsk-test-{key}.sh")))
             }
             fn launcher_path(&self, key: &str) -> Result<PathBuf, String> {
@@ -12181,7 +12218,14 @@ command = ["/usr/local/bin/tsk-agent-launch"]
             agent_running: true,
         };
         assert_eq!(
-            check_with_host(&state, owner_id, &profiles, false, HostKind::Herdr, &mut host),
+            check_with_host(
+                &state,
+                owner_id,
+                &profiles,
+                false,
+                HostKind::Herdr,
+                &mut host
+            ),
             Err(DispatchError::NoAssignee)
         );
 

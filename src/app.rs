@@ -3833,8 +3833,8 @@ fn approve_review(
     Ok(())
 }
 
-/// How the reply box's `ctrl+s` starts its task: `None` for an unassigned (or archived) task,
-/// which unblocks to ready as before.
+/// How the reply box's `ctrl+s` starts its task: `None` for an unassigned task without
+/// `default_agent`, a person-assigned task, or an archived task, which unblocks to ready as before.
 fn reply_unblock_route(
     domain: &DomainState,
     model: &BoardModel,
@@ -3843,7 +3843,9 @@ fn reply_unblock_route(
 ) -> Option<(uuid::Uuid, dispatch::StartRoute, dispatch::AgentCheck)> {
     let id = model.reply_task_id()?;
     let task = domain.get(id)?;
-    if task.agent_assignee().is_none() || task.archived {
+    let default_agent = host.default_agent_profile();
+    if dispatch::effective_agent_assignee(task, default_agent.as_deref()).is_none() || task.archived
+    {
         return None;
     }
     let (route, check) = dispatch::start_route_checked(task, crate::domain::OWNER, host_kind, host);
@@ -5177,9 +5179,13 @@ fn handle_board_intent_with_host(
         Some(true) if outcome == IntentOutcome::Persisted && !save_recovery.is_pending() => {
             closing.append(&mut model.pending_closing);
             if let Some(target) = model.pending_reply_start.take() {
+                let default_agent = host.default_agent_profile();
                 after_reply = domain
                     .get(target)
-                    .filter(|task| task.agent_assignee().is_some() && !task.archived)
+                    .filter(|task| {
+                        dispatch::effective_agent_assignee(task, default_agent.as_deref()).is_some()
+                            && !task.archived
+                    })
                     .map(|task| {
                         let route =
                             dispatch::start_route(task, crate::domain::OWNER, host_kind, host);
@@ -12859,9 +12865,30 @@ mod quick_assign_tests {
         disk_at_launch: Vec<DomainState>,
         /// Fail the next save of this store handle once a launch begins.
         fail_save_at_launch: Option<TaskStore>,
+        /// Optional `[dispatch]` settings for desk-dispatch / `default_agent` tests.
+        dispatch_settings: crate::agents::DispatchSettings,
+        /// Desk panes opened by `create_desk_pane`.
+        desk_panes: Vec<String>,
     }
 
     impl DispatchHost for FakeHost {
+        fn dispatch_settings(&self) -> crate::agents::DispatchSettings {
+            self.dispatch_settings.clone()
+        }
+
+        fn create_desk_pane(
+            &mut self,
+            _workspace_label: &str,
+            _solo_tab_label: &str,
+            _solo_max_panes: usize,
+            pane_label: &str,
+            _cwd: &Path,
+        ) -> Result<(String, String), String> {
+            self.desk_panes.push(pane_label.to_string());
+            let pane_id = format!("w-desk:p{}", self.desk_panes.len());
+            Ok(("w-desk".into(), pane_id))
+        }
+
         fn inspect_cleanup_cached(
             &mut self,
             _: &Path,
@@ -13031,6 +13058,8 @@ mod quick_assign_tests {
             disk_at_launch: Vec::new(),
             fail_save_at_launch: None,
             cleanup: false,
+            dispatch_settings: crate::agents::DispatchSettings::default(),
+            desk_panes: Vec::new(),
         }
     }
 
@@ -15771,6 +15800,86 @@ mod quick_assign_tests {
         );
         assert_eq!(model.reply_draft(), None, "the box closed");
         assert_send_back_visible(&temp, &domain, ids[0], None);
+    }
+
+    /// `ctrl+s` send-back on an unassigned desk task with `[dispatch] default_agent` and
+    /// `desk_workspace` configured dispatches to the default agent instead of doing a plain start.
+    #[test]
+    fn send_back_on_unassigned_desk_task_with_default_agent_dispatches() {
+        let temp = Temp::new("review-send-back-desk-default", &["builder"]);
+        let mut domain = DomainState::new();
+        let id = domain
+            .create(
+                "review desk task",
+                None,
+                TaskScope::Global,
+                ProvenanceOrigin::Manual,
+                None,
+            )
+            .expect("create");
+        domain.assign_numbers_for_persistence();
+        domain
+            .review(
+                id,
+                crate::domain::ReviewDraft {
+                    done: Some("finished".into()),
+                    checks: vec![crate::domain::Check {
+                        text: "verify".into(),
+                        state: crate::domain::CheckState::Open,
+                    }],
+                    next: None,
+                    on: crate::domain::BlockOn::You,
+                },
+                "you",
+            )
+            .expect("review");
+        temp.store.reload_merge_save(&mut domain).expect("save");
+        let mut model = BoardModel::from_domain(&domain, None);
+        apply_intent(&mut domain, &mut model, BoardIntent::OpenTaskPage, None).expect("open");
+        apply_intent(&mut domain, &mut model, BoardIntent::BeginReply, None).expect("reply");
+        apply_intent(
+            &mut domain,
+            &mut model,
+            BoardIntent::EditInsertText("clean up stale items".into()),
+            None,
+        )
+        .expect("type");
+
+        let mut host = fake_host(&temp);
+        host.dispatch_settings = crate::agents::DispatchSettings {
+            worktrees: None,
+            default_agent: Some("builder".into()),
+            desk_workspace: Some("tsk".into()),
+            desk_solo_tab: Some("solo".into()),
+            desk_solo_max_panes: Some(4),
+        };
+        handle(
+            &temp,
+            &mut domain,
+            &mut model,
+            BoardIntent::ReplySaveUnblock,
+            &mut host,
+        );
+        assert_eq!(host.ran, 1, "one desk launch");
+        assert_eq!(host.desk_panes.len(), 1, "one desk pane created");
+        let saved = temp.store.load().expect("reload");
+        let task = saved.get(id).expect("task");
+        assert_eq!(task.status, HumanStatus::Started);
+        assert_eq!(task.agent_assignee(), Some("builder"));
+        assert!(
+            task.dispatch
+                .as_ref()
+                .is_some_and(|d| d.desk && d.pane_id.as_deref() == Some("w-desk:p1")),
+            "dispatch record persisted: {:?}",
+            task.dispatch
+        );
+        let round = task.past_blocks.last().expect("closed review round");
+        assert!(round.is_review());
+        assert_eq!(round.resolution, Some(crate::domain::Resolution::SentBack));
+        assert_eq!(
+            round.replies.last().map(|r| r.text.as_str()),
+            Some("clean up stale items")
+        );
     }
 
     /// `ctrl+s` on a review whose agent is gone saves the feedback, asks, and the relaunched

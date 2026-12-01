@@ -1122,9 +1122,9 @@ impl DispatchSettings {
         let desk_solo_max_panes = match table.get("desk_solo_max_panes") {
             None => None,
             Some(item) => {
-                let value = item
-                    .as_integer()
-                    .ok_or_else(|| invalid("desk_solo_max_panes must be a positive integer".into()))?;
+                let value = item.as_integer().ok_or_else(|| {
+                    invalid("desk_solo_max_panes must be a positive integer".into())
+                })?;
                 if value < 1 {
                     return Err(invalid("desk_solo_max_panes must be at least 1".into()));
                 }
